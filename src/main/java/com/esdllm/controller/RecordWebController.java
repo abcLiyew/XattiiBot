@@ -386,6 +386,15 @@ public class RecordWebController {
             log.debug("读实时索引失败（可能正被 ffmpeg 重写）：{}", e.toString());
             return ResponseEntity.status(503).body(Map.of("ok", false, "error", "索引正在生成，请稍候"));
         }
+        // 🔴 2026-11-23 修：readAllLines 读到"ffmpeg 正重写到一半的空文件"时**返回空 List 而不抛异常**，
+        // 于是上面的 catch 进不去，rewritePlaylist("") 返回空串 ⇒ 回 200 + 空 body。
+        // 播放器拿到一个"没有任何切片"的合法 m3u8，就卡在那儿不出画面（生产 access log 里
+        // 大量 `GET index.m3u8 -> 200 0` 就是它）。必须把"空/只有头没有切片"也当未就绪回 503，
+        // 让 hls.js 按可重试错误处理，而不是当成一份空清单。
+        if (!hasSegmentLine(lines)) {
+            log.debug("实时索引暂时没有切片（ffmpeg 正在重写）：{}", dir);
+            return ResponseEntity.status(503).body(Map.of("ok", false, "error", "索引正在生成，请稍候"));
+        }
 
         return ResponseEntity.ok()
                 .contentType(MediaType.parseMediaType("application/vnd.apple.mpegurl"))
@@ -400,7 +409,20 @@ public class RecordWebController {
      * （或者把 {@code #EXTINF} 后面的时长当切片名），播放器表现是"列表能拿到、就是不出画面"，
      * 在浏览器里极难定位。实测 ffmpeg 6.1 写的是纯文件名（不是绝对路径），
      * 但万一以后换版本改成绝对路径，这里取 basename 也能兜住。
-     */
+      清单里有没有至少一行切片（非注释、非空）—— 没有就等于"还没就绪"。 */
+    private static boolean hasSegmentLine(List<String> lines) {
+        if (lines == null) {
+            return false;
+        }
+        for (String line : lines) {
+            String t = line == null ? "" : line.trim();
+            if (!t.isEmpty() && !t.startsWith("#")) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     static String rewritePlaylist(List<String> lines) {
         StringBuilder sb = new StringBuilder(lines.size() * 24);
         for (String line : lines) {
@@ -456,7 +478,10 @@ public class RecordWebController {
         }
         Path file = dir.resolve(name);
         if (!Files.isRegularFile(file)) {
-            // 已被 delete_segments 回收，或播放器在追一个刚滚出窗口的切片
+            // 已被 delete_segments 回收，或播放器在追一个刚滚出窗口的切片。
+            // 🔴 2026-11-23：404 加 no-store，避免 nginx/浏览器把"切片不存在"缓存住，
+            // 那样播放器按旧清单重拉时拿到的还是 404，会一直错下去（生产 499 风暴的成因之一）。
+            response.setHeader("Cache-Control", "no-store");
             writeError(response, 404, "切片已滚出窗口");
             return;
         }

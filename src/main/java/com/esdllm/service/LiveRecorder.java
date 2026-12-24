@@ -65,16 +65,27 @@ public class LiveRecorder {
     private static final String RW_TIMEOUT_MICROS = "15000000";
 
     /**
-     * 实时预览的切片时长（秒）。延迟 ≈ {@code HLS_SEGMENT_SECONDS × HLS_LIST_SIZE}，
-     * 但播放器通常只滞后 2~3 片 ⇒ 实测 6~12 秒。
+     * 实时预览的切片时长（秒）。
+     *
+     * <p>🔴 2026-11-23 从 2 调到 4：2 秒片 + 6 片窗口只有 12 秒，跨境到香港 + 手机 4G
+     * 的往返延迟下，播放器拿到 m3u8 再去取片时那片常已被 {@code delete_segments} 删掉，
+     * 于是 404 → 回索引重拉 → 又慢一步 → <b>无限重拉、画面一直转圈</b>（生产 access log 实况）。
+     * 4 秒片把窗口拉到 64 秒，给网络抖动留足余量；代价是首帧延迟略增（约 15–25 秒），
+     * 换来"能稳定播"——对直播预览，稳定比低延迟重要。
+     *
+     * <p>另一个收益：切片数少一半 ⇒ {@code Files.list} / mtime 比较 / m3u8 体积都减半。
      */
-    private static final int HLS_SEGMENT_SECONDS = 2;
+    private static final int HLS_SEGMENT_SECONDS = 4;
 
     /**
-     * 实时预览保留多少个切片。别调大：这是<b>滚动窗口</b>，
-     * 每个切片都占磁盘，且 {@code delete_segments} 只保证窗口内可播（窗口外已被删，播放器会 404）。
+     * 实时预览保留多少个切片（窗口 = {@code HLS_SEGMENT_SECONDS × HLS_LIST_SIZE}，现为 96 秒）。
+     *
+     * <p>🔴 2026-11-23 从 6 → 16 → 24：窗口必须显著大于"网络 RTT + 播放器缓冲 + 一片的下载耗时"，
+     * 否则切片在取用前就滚出窗口。低码率预览一片约 250 KB，24 片约 6 MB，
+     * 在 98 KB/s 的链路上要 60 秒才能预取完 —— 窗口 96 秒刚好覆盖。
+     * 磁盘增量可忽略（滚动窗口，{@code delete_segments} 持续回收）。
      */
-    private static final int HLS_LIST_SIZE = 6;
+    private static final int HLS_LIST_SIZE = 24;
 
     /**
      * 等待进程退出时，在"时长上限"之外额外给的宽限（秒）。
@@ -199,7 +210,7 @@ public class LiveRecorder {
      *
      * <pre>
      * ffmpeg -hide_banner -loglevel warning -nostdin -y
-     *        -headers "Referer: https://live.bilibili.com/\r\n" -user_agent UA
+     *        -headers "Referer: <a href="https://live.bilibili.com/">...</a>\r\n" -user_agent UA
      *        -rw_timeout 15000000 -reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 5
      *        -i &lt;url&gt; -t &lt;limit&gt; -c copy -f flv &lt;out&gt;
      * </pre>
@@ -230,18 +241,20 @@ public class LiveRecorder {
      *
      * <p>为什么要第二路：录制用的是 {@code -f flv}，而 flv 的索引（moov）在文件末尾 ——
      * <b>没收尾的文件根本没法播</b>，所以"录制中可预览"只能靠边录边产出<b>切片</b>。
-     * HLS 就是为这件事设计的：每 2 秒一个 {@code .ts}、外加一个不断更新的 {@code index.m3u8}，
-     * 播放器轮询索引就能跟着录制的尾巴走（延迟 ≈ 切片时长 × 列表长度）。
+     * HLS 就是为这件事设计的：每 4 秒一个 {@code .ts}、外加一个不断更新的 {@code index.m3u8}，
+     * 播放器轮询索引就能跟着录制的尾巴走（窗口 ≈ 切片时长 × 列表长度 = 64 秒）。
      *
-     * <p><b>为什么能"零成本"</b>：第二路仍是 {@code -c copy}，不重编码 ——
-     * 只是把同一份码流多封装一次成 MPEG-TS，CPU 近似为 0；磁盘靠
-     * {@code delete_segments} 只留最近 {@code hls_list_size} 片（≈12 秒），增量可忽略。
+     * <p><b>为什么能"零成本"</b>：第二路默认<b>不再是</b> {@code -c copy}（2026-11-23 改，见下），
+     * 而是按 {@code biliRecordPreviewKbps} 转成 480p/500kbps —— 因为观众在跨境慢链路上，
+     * 原画 1.5 Mbps 根本播不动。转码代价是约半个 CPU 核（4 核机可接受）。
+     * 把该配置设为 {@code 0} 可退回 {@code -c copy} 原画直通（同机房/内网才有意义）。
+     * 磁盘靠 {@code delete_segments} 只留最近 {@code hls_list_size} 片（≈96 秒），增量可忽略。
      *
      * <p>⚠️ 两个必须重复写的选项：
      * <ul>
-     *   <li>{@code -c copy}：它是<b>输出选项</b>，只作用于紧随其后的那个输出 ——
-     *       第二路不写就变成默认编码（4 核机上会直接把录制拖垮）；</li>
-     *   <li>{@code -t}：同上，不写的话第二路会一直跑到流断（第一路的 {@code -t} 管不着它）。</li>
+     *   <li>{@code -t}：它是<b>输出选项</b>，只作用于紧随其后的那个输出 ——
+     *       第二路不写就会一直跑到流断（第一路的 {@code -t} 管不着它）。</li>
+     *   <li>{@code -c:v}/{@code -c:a}：同上，只作用于紧随其后的那个输出。</li>
      * </ul>
      *
      * <p>⚠️ {@code omit_endlist}：录制中不能让 m3u8 出现 {@code #EXT-X-ENDLIST}，
@@ -285,11 +298,50 @@ public class LiveRecorder {
         cmd.add("flv");
         cmd.add(out.toString());
         if (previewDir != null) {
-            // —— 输出 2：实时预览 HLS（`-c copy` 与 `-t` 都必须重写，见上）——
+            // —— 输出 2：实时预览 HLS（`-t` 必须重写；编码方式见下）——
             cmd.add("-t");
             cmd.add(String.valueOf(Math.max(1, limitSeconds)));
-            cmd.add("-c");
-            cmd.add("copy");
+            // 🔴 2026-11-23：预览这一路从 `-c copy` 改成**按码率转码**。
+            //   原因（生产实测，不是推测）：这台机在香港，回大陆实测 98 KB/s，
+            //   而原画 1.5 Mbps ≈ 190 KB/s —— 一片 750 KB 要下 8 秒，内容是 4 秒，
+            //   播放器永远在追，表现为"一直转圈"。窗口从 12 秒调到 96 秒也只是让它
+            //   追得慢一点，改不了"每秒入不敷出"这个事实。
+            //   转成 480p/500kbps 后 ≈ 70 KB/s，链路才有余量。
+            //   ⚠️ 存档 flv 不受影响，仍是 -c copy 原画。
+            int previewKbps = previewKbps();
+            if (previewKbps > 0) {
+                int kbps = previewKbps;
+                cmd.add("-vf");
+                // 只降不升：源比 480p 还小时不放大（放大只会更大更糊）
+                cmd.add("scale=-2:min(480\\,ih)");
+                cmd.add("-c:v");
+                cmd.add("libx264");
+                cmd.add("-preset");
+                cmd.add("veryfast");
+                cmd.add("-b:v");
+                cmd.add(kbps + "k");
+                cmd.add("-maxrate");
+                cmd.add((kbps * 11 / 10) + "k");
+                cmd.add("-bufsize");
+                cmd.add((kbps * 2) + "k");
+                // 🔴 切片必须从关键帧开始（independent_segments 的前提）：
+                //   源的关键帧间隔不定，不强制的话 hls 会切在非关键帧上，
+                //   播放器取片直接花屏/黑屏。强制与切片时长对齐。
+                cmd.add("-force_key_frames");
+                cmd.add("expr:gte(t,n_forced*" + HLS_SEGMENT_SECONDS + ")");
+                cmd.add("-sc_threshold");
+                cmd.add("0");
+                cmd.add("-c:a");
+                cmd.add("aac");
+                cmd.add("-b:a");
+                cmd.add("64k");
+                cmd.add("-ac");
+                cmd.add("2");
+            } else {
+                // 0 = 原画直通（同机房/内网才该这么配）
+                cmd.add("-c");
+                cmd.add("copy");
+            }
             cmd.add("-f");
             cmd.add("hls");
             cmd.add("-hls_time");
@@ -303,6 +355,15 @@ public class LiveRecorder {
             cmd.add(previewDir.resolve("index.m3u8").toString());
         }
         return cmd;
+    }
+
+    /** 实时预览的目标码率（kbps）；{@code ≤0} 表示原画直通。每次现读，改配置即时生效。 */
+    private int previewKbps() {
+        if (loadDSConfig == null) {
+            return LoadDSConfig.DEFAULT_RECORD_PREVIEW_KBPS;
+        }
+        return loadDSConfig.intOf(LoadDSConfig.KEY_BILI_RECORD_PREVIEW_KBPS,
+                LoadDSConfig.DEFAULT_RECORD_PREVIEW_KBPS);
     }
 
     /**
@@ -378,8 +439,8 @@ public class LiveRecorder {
      * <b>压缩命令</b>：降分辨率 + H.265 重编码，用来把超出水位的录播腾出空间。
      *
      * <pre>
-     * ffmpeg -i in.flv -vf "scale=-2:min(&lt;h&gt;\,ih)" -c:v libx265 -preset &lt;p&gt; -crf &lt;crf&gt;
-     *        -tag:v hvc1 -c:a aac -b:a 128k -movflags +faststart out.mp4
+     * ffmpeg -i in.flv -vf "scale=-2:min(&lt;h&gt;\,ih)" -c:v libx264 -preset &lt;p&gt; -crf &lt;crf&gt;
+     *        -c:a aac -b:a 128k -movflags +faststart out.mp4
      * </pre>
      *
      * <p><b>这是本项目里唯一一条"慢"命令</b>：纯 CPU 重编码，4 核机器上 15 GB 可能要数小时。
@@ -391,8 +452,9 @@ public class LiveRecorder {
      *       480p 的源<b>放大</b>到 720p —— 体积反而涨，这就闹笑话了。
      *       逗号在 filter 语法里是分隔符，所以这里要写成 {@code \,}（不放引号，因为参数是直接
      *       传给进程的，引号会变成字面量）。</li>
-     *   <li>{@code -tag:v hvc1}：HEVC 在 mp4 里的两种标记，{@code hvc1} 比默认的
-     *       {@code hev1} 被更多播放器认（尤其 Apple 系）。零成本，就加上。</li>
+     *   <li>🔴 2026-11-23：<b>编码器从 libx265 改成 libx264</b>，并去掉 {@code -tag:v hvc1}。
+     *       HEVC 在手机/老电脑/不少浏览器里靠软解，是"回放很卡"的首因；H.264 全平台硬解。
+     *       代价是同 CRF 下体积大约多 20~30%。已有的 H.265 存档不会被重压。</li>
      *   <li>音频统一转 AAC 128k：音频转码开销可以忽略，换来的是一致性
      *       （不必赌源里一定是 AAC）。</li>
      * </ul>
@@ -401,8 +463,8 @@ public class LiveRecorder {
      * @param in     源文件（flv）
      * @param out    目标 mp4
      * @param height 目标最大高度（≤0 = 不改分辨率，此时不加 {@code -vf}）
-     * @param crf    H.265 的 CRF
-     * @param preset x265 preset（越慢越省体积）
+     * @param crf    H.264 的 CRF
+     * @param preset x264 preset（越慢越省体积）
      */
     public List<String> compressCommand(String ffmpeg, Path in, Path out,
                                         int height, int crf, String preset) {
@@ -421,13 +483,16 @@ public class LiveRecorder {
             cmd.add("scale=-2:min(" + height + "\\,ih)");
         }
         cmd.add("-c:v");
-        cmd.add("libx265");
+        // 🔴 2026-11-23 从 libx265 换成 libx264：HEVC 在手机/老电脑/部分浏览器里
+        // 没有硬解、要走软解 ⇒ 播放掉帧发热卡顿（用户"回放很卡"的首因）。
+        // H.264 是全平台硬解标配，同 CRF 下体积大约多 20~30%，换来"哪儿都能流畅播"。
+        // 注意：已有的 H.265 存档不会被重压（压缩是一次性的），只影响今后新压的。
+        cmd.add("libx264");
         cmd.add("-preset");
         cmd.add(preset);
         cmd.add("-crf");
         cmd.add(String.valueOf(crf));
-        cmd.add("-tag:v");
-        cmd.add("hvc1");
+        // hvc1 是 HEVC 在 mp4 里的标记，x264 产出的是 AVC，绝不能留 —— 留了播放器会按 HEVC 解，直接花屏
         cmd.add("-c:a");
         cmd.add("aac");
         cmd.add("-b:a");

@@ -186,7 +186,9 @@ public final class HttpFileSupport {
             }
             remaining--;
         }
-        byte[] buffer = new byte[1 << 16];
+        // 2026-11-23：64KB → 256KB。GB 级视频拖动时这里要循环上千次读写，
+        // 缓冲大一点显著减少 syscall 次数（Tomcat 的响应流本身也吃这个 buffer）。
+        byte[] buffer = new byte[1 << 18];
         long left = length;
         long written = 0;
         while (left > 0) {

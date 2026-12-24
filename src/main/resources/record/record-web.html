@@ -333,7 +333,7 @@
    *
    * 和「播放」的区别：播放要先 flv→mp4 转壳（几秒到十几秒，而且录制中根本转不了），
    * 实时是直接播 ffmpeg 边录边切出来的 ts 片段，延迟约 10 秒。
-   * 注意它只有很短的窗口（服务端只留最近 6 个切片），所以拖不回更早的内容。
+   * 注意它只有很短的窗口（服务端只留最近 24 个切片 ≈ 96 秒），所以拖不回更早的内容。
    */
   function doLive(fid, card, btn) {
     var video = card.querySelector('video');
@@ -341,10 +341,18 @@
     var url = '/record/live/' + encodeURIComponent(TOKEN) + '/' + fid + '/index.m3u8';
     video.style.display = 'block';
     video.removeAttribute('src');
-    hint('实时画面比主播慢 10 秒左右（由切片窗口决定）。关掉这块卡片或刷新页面即停止，不会一直占服务器带宽。');
+    hint('实时画面比主播慢 15 秒左右（由切片窗口决定）。关掉这块卡片或刷新页面即停止，不会一直占服务器带宽。');
 
     if (window.Hls && window.Hls.isSupported()) {
-      hls = new Hls({ liveSyncDurationCount: 3 });
+      // liveSyncDurationCount：从列表尾部倒数第几片开始播。
+      // 2026-11-23：服务端把实时那一路转码成 480p/500kbps（原画 1.5Mbps 在跨境链路上
+      // 一片要下 8 秒、内容只有 4 秒，永远追不上 ⇒ 一直转圈），一片约 250KB。
+      // 4 片起播 = 离直播边缘约 16 秒，兼顾"别太旧"和"别贴边缘被 404"。
+      hls = new Hls({
+        liveSyncDurationCount: 4,
+        maxBufferLength: 30,     // 慢链路上别无限囤，囤多了反而更容易雪崩重载
+        backBufferLength: 30
+      });
       hls.loadSource(url);
       hls.attachMedia(video);
       hls.on(Hls.Events.MANIFEST_PARSED, function () {

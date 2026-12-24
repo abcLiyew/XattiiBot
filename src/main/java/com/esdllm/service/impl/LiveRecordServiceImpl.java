@@ -1305,6 +1305,16 @@ public class LiveRecordServiceImpl implements LiveRecordService {
         if (ST_FAILED.equalsIgnoreCase(snapshot.getStatus())) {
             throw new IOException("编号 " + fid + " 这一场没录到文件");
         }
+        // 🔴 2026-11-23 锁外 fast path：绝大多数请求拿到的已经是 mp4（取用一次就转好了），
+        // 根本不需要进全局 remuxLock。原先每个 play/Range 请求都排队等锁，一场 1.8G 转 mp4
+        // 期间**全站所有回放都被串行阻塞** —— 浏览器拖进度条要发好几个 Range 请求，
+        // 表现就是"播着播着卡住"。这里在锁外判断"已是 mp4 且文件在"就直接返回，
+        // 只有确实需要转码的才进锁（进锁后仍会重读记录，见下面原有逻辑）。
+        Path ready = resolveRelative(snapshot.getPath());
+        if (ready != null && Files.isRegularFile(ready)
+                && ready.getFileName().toString().toLowerCase().endsWith(".mp4")) {
+            return ready;
+        }
         synchronized (remuxLock) {
             LiveRecordFile fresh = findFile(fid);
             if (fresh == null) {

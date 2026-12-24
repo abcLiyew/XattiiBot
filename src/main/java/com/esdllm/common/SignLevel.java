@@ -28,8 +28,10 @@ public enum SignLevel {
     EIGHT(520.0,"情投意合","亲密"),
     NINE(630.0,"挚友","无话不谈"),
     /** 超过 NINE 之后的彩蛋档。阈值取 1000：既有明确上界，也不至于让 631 的人"距离下一级 369"太怪 */
-    TEN(1000.0,"超级无敌挚友","无话不谈");
+    TEN(1000.0,"超级无敌挚友","无话不谈"),
 
+    /** 满级*/
+    MAX(Double.MAX_VALUE,"最强好友","满级大佬");
     private final Double empirical;
 
     private final String opinion;
@@ -49,7 +51,7 @@ public enum SignLevel {
      * 或者（更糟）拿一个极大阈值减出来一串天文数字。
      */
     public boolean isMax() {
-        return this == TEN;
+        return this == MAX;
     }
 
     @Override

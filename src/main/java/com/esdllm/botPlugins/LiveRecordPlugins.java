@@ -717,6 +717,35 @@ public class LiveRecordPlugins {
             Long groupId = event.getGroupId();
             Long qqUid = event.getUserId();
             long size = row.getSizeBytes() == null ? 0 : row.getSizeBytes();
+
+            // 🔴 2026-11-23：超大文件不再让 NapCat 拉去上传 —— 1.8G 那次把 qq 进程
+            // 撑到 OOM（dmesg: anon-rss 5.7GB，退出码 9），整个消息链路重启、发送无声消失。
+            // 网页在线看是零上传的，多大都行；超阈值就改发链接。
+            // 群用群令牌（只看本群）；私聊用全局管理码 —— 私聊的发起者本就是 botadmin/所有者，
+            // 且 1.8G OOM 那次正是私聊（1825330295），不能把私聊留在这个坑里。
+            long directMaxMb = loadDSConfig.intOf(LoadDSConfig.KEY_BILI_RECORD_DIRECT_SEND_MAX_MB,
+                    LoadDSConfig.DEFAULT_RECORD_DIRECT_SEND_MAX_MB);
+            if (directMaxMb > 0 && size > directMaxMb * 1024L * 1024L
+                    && recordWebAuth.enabled()) {
+                String token = groupId != null
+                        ? recordWebAuth.groupToken(groupId) : recordWebAuth.adminToken();
+                String link = recordWebAuth.link(token);
+                if (link != null) {
+                    send(bot, event, "文件 #" + fid + " 有 " + humanBytes(size)
+                            + "，直接发会撑爆机器人的 QQ 进程（真实事故：1.8G 那次 NapCat 被 OOM 杀掉，"
+                            + "整条消息链路重启）。已改为在线看，不占群文件、不耗上传带宽：\n" + link
+                            + "\n（想存到本地可打开链接后点下载。确需强制发文件请告知管理员调高 "
+                            + LoadDSConfig.KEY_BILI_RECORD_DIRECT_SEND_MAX_MB + "）");
+                    return;
+                }
+                // 网页总闸开着但拼不出公网链接 ⇒ 不静默回落到大文件发送（那正是会 OOM 的路），
+                // 给出明确指引，让人先去配好网页基址。
+                send(bot, event, "文件 #" + fid + " 有 " + humanBytes(size)
+                        + "，太大不能直发（会把机器人 QQ 进程撑爆）。在线看功能已开但基址不可用："
+                        + recordWebAuth.baseUrlAdvice());
+                return;
+            }
+
             boolean needMp4 = row.getPath() == null
                     || !row.getPath().toLowerCase().endsWith(".mp4");
             send(bot, event, "开始准备 #" + fid + "（" + humanBytes(size) + "）"

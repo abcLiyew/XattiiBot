@@ -120,7 +120,7 @@ public class SignInPlugins {
                             "好感度等级：" + sign.getSignLevel().getOpinion() + "\n" +
                             "对你的态度：" + sign.getSignLevel().getAttitude() + "\n" +
                             (sign.getSignLevel().isMax() ? "已满级"
-                                    : "距离下一级"+distanceNextBigDecimal.setScale(2, RoundingMode.HALF_UP).doubleValue()))
+                                    : "距离下一级："+distanceNextBigDecimal.setScale(2, RoundingMode.HALF_UP).doubleValue()))
                     .build();
             bot.sendMsg(event, msg, false);
         } else {
@@ -133,12 +133,13 @@ public class SignInPlugins {
     public void query(Bot bot, AnyMessageEvent event) {
         Long groupId = event.getGroupId();
         Long qqUid = event.getUserId();
-        LambdaQueryWrapper<SignInRecords> queryWrapper = new LambdaQueryWrapper<>();
-        queryWrapper.eq(SignInRecords::getQqUid, qqUid);
-        if (!Objects.isNull(groupId)) {
-            queryWrapper.eq(SignInRecords::getGroupId, groupId);
-        }
+        LambdaQueryWrapper<SignInRecords> queryWrapper = getQueryWrapperByqQq(groupId, qqUid);
         SignInRecords serviceOne = signInRecordsService.getOne(queryWrapper);
+        if (Objects.isNull(serviceOne)) {
+            // 从未签到过：getOne 返回 null 是正常结果，不能直接 getEmpirical()（否则 NPE）
+            bot.sendMsg(event, MsgUtils.builder().at(qqUid).text(" 你还没有签到记录，先发「签到」吧").build(), false);
+            return;
+        }
         SignLevel signLevel = SignInInfo.buildSignLevel(serviceOne.getEmpirical());
         double distanceNext = BigDecimal.valueOf(signLevel.getEmpirical() - serviceOne.getEmpirical()).setScale(2, RoundingMode.HALF_UP).doubleValue();
         String msg = MsgUtils.builder().at(qqUid).text(" \nuid:" + serviceOne.getSid() + "\n" +
@@ -149,6 +150,20 @@ public class SignInPlugins {
                         (signLevel.isMax() ? "已满级" : "距离下一级："+distanceNext))
                 .build();
         bot.sendMsg(event, msg, false);
+    }
+
+    public static LambdaQueryWrapper<SignInRecords> getQueryWrapperByqQq(Long groupId, Long qqUid) {
+        LambdaQueryWrapper<SignInRecords> queryWrapper = new LambdaQueryWrapper<>();
+        queryWrapper.eq(SignInRecords::getQqUid, qqUid);
+        if (!Objects.isNull(groupId)) {
+            queryWrapper.eq(SignInRecords::getGroupId, groupId);
+        } else {
+            // 私聊必须显式限定 group_id IS NULL：不加这一句，wrapper 只剩 qq_uid，
+            // 会把该用户在所有群 + 私聊的记录一起捞出来，getOne 直接抛
+            // TooManyResultsException（2026-12-04 实测：私聊「查询」整个插件崩掉、用户收不到任何回复）
+            queryWrapper.isNull(SignInRecords::getGroupId);
+        }
+        return queryWrapper;
     }
 
     @AnyMessageHandler

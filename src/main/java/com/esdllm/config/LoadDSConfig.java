@@ -275,6 +275,46 @@ public class LoadDSConfig {
     public static final int DEFAULT_RECORD_BASE64_MAX_MB = 24;
 
     /**
+     * 默认"直接发文件"的体积上限（MB），超过就改发在线看链接，默认 300。
+     *
+     * <p>🔴 2026-11-23：1.8G 那次发送让 NapCat 的 qq 进程 OOM 被杀（退出码 9），
+     * 整个消息链路重启。根因是 url 模式下 NapCat 要把整个文件读进内存再上传，
+     * 7.8G 的机器扛不住 1.8G × 若干份。超大文件根本不该走 QQ 文件通道 ——
+     * 网页在线看是零上传的，多大都行。设为 0 可关闭这个保护（不推荐）。
+     */
+    public static final int DEFAULT_RECORD_DIRECT_SEND_MAX_MB = 300;
+
+    /**
+     * 默认的实时预览码率（kbps），{@code 500} —— 480p。
+     *
+     * <p>🔑 2026-11-23 实测出来的数：这台机器在香港，回大陆只有 30M <b>标称</b>带宽，
+     * 实际到国内链路 <b>丢包 30%、RTT 170ms</b>。开 BBR + 把 nginx 的
+     * {@code proxy_pass https://botapi.kitties.cn}（解析回自己公网 IP，绕一圈）改成
+     * {@code 127.0.0.1:2233} 之后，实测从 <b>10 KB/s 提升到 98 KB/s</b> —— 9 倍，
+     * 但录制原画的 <b>1.5 Mbps ≈ 190 KB/s</b> 仍然塞不进去：
+     * 一片 750 KB 要下 8 秒，而它只有 4 秒内容 ⇒ 播放器永远在追，画面一直转圈。
+     *
+     * <p>结论：<b>实时预览必须比录制码率低一个数量级</b>，否则链路上限就是天花板，
+     * 跟 HLS 窗口调多大完全无关（那一条已经调到 64 秒，仍然是追不上）。
+     * 500 kbps ≈ 70 KB/s，在 98 KB/s 的链路下留 1.4 倍余量 —— 这是"能稳定看"的下限。
+     *
+     * <p>⚠️ 它<b>只影响网页实时预览</b>：存档 flv 依旧是 {@code -c copy} 原画，
+     * 取用/下载/回放的画质一点不减。
+     */
+    public static final int DEFAULT_RECORD_PREVIEW_KBPS = 500;
+
+    /**
+     * 配置键：实时预览那一路的目标码率（kbps），默认 {@value #DEFAULT_RECORD_PREVIEW_KBPS}。
+     *
+     * <p>{@code 0} = 回到原画直通（{@code -c copy}，零 CPU）。只有在
+     * "观众与服务器同机房/内网"或链路上行足够时才该这么配。
+     *
+     * <p>代价是<b>一路 CPU 转码</b>：4 核机上 480p veryfast 约占半个核，
+     * 与录制本身（{@code -c copy}，几乎为 0）相比这是唯一的重活。
+     */
+    public static final String KEY_BILI_RECORD_PREVIEW_KBPS = "biliRecordPreviewKbps";
+
+    /**
      * 配置键：<b>录播总闸</b>。取值 {@code true/1/on/yes} 才开，<b>默认关</b>。
      *
      * <p><b>为什么默认关</b>：录播是**唯一会持续占用磁盘和带宽**的功能 ——
@@ -460,6 +500,14 @@ public class LoadDSConfig {
      * （两端各一份）⇒ 大文件用它只会把两个进程一起搞崩。超过就明确拒绝并提示改用 url 模式。
      */
     public static final String KEY_BILI_RECORD_BASE64_MAX_MB = "biliRecordBase64MaxMb";
+
+    /**
+     * 配置键：{@code url/base64/local} 交付时"直接发文件"的体积上限（MB），默认 {@code 300}。
+     *
+     * <p>超过的文件不再让 NapCat 拉去上传（会把 QQNT 进程撑到 OOM），
+     * 改为回一条网页在线看链接。设为 {@code 0} 关闭保护。
+     */
+    public static final String KEY_BILI_RECORD_DIRECT_SEND_MAX_MB = "biliRecordDirectSendMaxMb";
 
     /**
      * 配置键：<b>录播网页</b>总闸。取值 {@code true/1/on/yes} 才开，<b>默认关</b>。
@@ -1136,6 +1184,11 @@ public class LoadDSConfig {
                 || KEY_BILI_RECORD_COMPRESS_PRESET.equals(key)) {
             log.info("录播压缩参数已改：{} = {}（⚠️ preset 在 4 核机上耗时差别数倍，fast 与 medium 之间能差一倍多）",
                     key, configMap.get(key));
+        } else if (KEY_BILI_RECORD_PREVIEW_KBPS.equals(key)) {
+            int kbps = intOf(key, DEFAULT_RECORD_PREVIEW_KBPS);
+            log.info("实时预览码率已设为 {}kbps（{}；只影响网页实时画面，存档原画不变）",
+                    kbps, kbps <= 0 ? "0=原画直通，零转码，但跨境链路基本播不动"
+                            : "约 " + (kbps / 8) + " KB/s");
         } else if (KEY_BILI_RECORD_DIR.equals(key)) {
             log.info("录播目录已设为 [{}]（⚠️ 相对进程工作目录，与 ./resources/ 同一口径；"
                     + "改它不会搬迁已有记录指向的文件，请自行处理）", configMap.get(key));
@@ -1150,7 +1203,8 @@ public class LoadDSConfig {
                     key, configMap.get(key));
         } else if (KEY_BILI_RECORD_LINK_TTL_MINUTES.equals(key)
                 || KEY_BILI_RECORD_LINK_MAX_USES.equals(key)
-                || KEY_BILI_RECORD_BASE64_MAX_MB.equals(key)) {
+                || KEY_BILI_RECORD_BASE64_MAX_MB.equals(key)
+                || KEY_BILI_RECORD_DIRECT_SEND_MAX_MB.equals(key)) {
             log.info("录播下载链接参数已改：{} = {}", key, configMap.get(key));
         } else if (KEY_BILI_RECORD_WEB_ENABLED.equals(key)) {
             boolean on = isEnabled(key);

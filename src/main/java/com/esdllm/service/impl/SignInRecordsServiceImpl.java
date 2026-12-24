@@ -2,6 +2,7 @@ package com.esdllm.service.impl;
 
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
 import com.baomidou.mybatisplus.extension.service.impl.ServiceImpl;
+import com.esdllm.botPlugins.SignInPlugins;
 import com.esdllm.mapper.SignInRecordsMapper;
 import com.esdllm.model.SignInRecords;
 import com.esdllm.model.respObj.SignInInfo;
@@ -24,13 +25,7 @@ public class SignInRecordsServiceImpl extends ServiceImpl<SignInRecordsMapper, S
     implements SignInRecordsService{
     @Override
     public SignInInfo isSign(Long qqUid, Long groupId) {
-        LambdaQueryWrapper<SignInRecords> queryWrapper = new LambdaQueryWrapper<>();
-        queryWrapper.eq(SignInRecords::getQqUid,qqUid);
-        if (!Objects.isNull(groupId)){
-            queryWrapper.eq(SignInRecords::getGroupId,groupId);
-        }else {
-            queryWrapper.isNull(SignInRecords::getGroupId);
-        }
+        LambdaQueryWrapper<SignInRecords> queryWrapper = SignInPlugins.getQueryWrapperByqQq(groupId, qqUid);
         SignInRecords signInRecords = this.getOne(queryWrapper);
         // 每次调用独立创建返回对象，避免单例 Service 的实例字段被多线程共享
         SignInInfo signInInfo = new SignInInfo();
