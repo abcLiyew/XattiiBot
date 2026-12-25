@@ -135,6 +135,12 @@ public class LiveRecordServiceImpl implements LiveRecordService {
     private final AtomicBoolean maintaining = new AtomicBoolean(false);
     /** 压缩任务重入闸：同一时间只允许一个压缩在跑（哪怕巡检每几分钟踢一次） */
     private final AtomicBoolean compressing = new AtomicBoolean(false);
+    /**
+     * 🔴 2026-12-25：压缩熔断闸。一旦某场因墙钟超时没能压完（说明当前 4 核机算力
+     * 根本压不动这个量级的录播，继续试下一场只会一场接一场白烧 CPU），
+     * 本进程内不再发起新的压缩，直到人工调参/重启。
+     */
+    private final AtomicBoolean compressExhausted = new AtomicBoolean(false);
 
     /** 上次 tick 的墙钟，用来做"可配置间隔"的节流（调度本身的频率是固定的 10 秒） */
     private volatile long lastTickAt = 0L;
@@ -848,9 +854,9 @@ public class LiveRecordServiceImpl implements LiveRecordService {
         return null;
     }
 
-    /** 踢一次后台压缩（已有任务在跑就直接返回）。 */
+    /** 踢一次后台压缩（已有任务在跑、或已因超时熔断就直接返回）。 */
     private void kickCompress() {
-        if (!compressing.compareAndSet(false, true)) {
+        if (compressExhausted.get() || !compressing.compareAndSet(false, true)) {
             return;
         }
         try {
@@ -875,6 +881,9 @@ public class LiveRecordServiceImpl implements LiveRecordService {
      * 所以刻意不并行、也不放在调度线程里。
      */
     private void compressLoop() {
+        if (compressExhausted.get()) {
+            return;
+        }
         long compressMb = loadDSConfig.intOf(LoadDSConfig.KEY_BILI_RECORD_COMPRESS_TOTAL_MB,
                 LoadDSConfig.DEFAULT_RECORD_COMPRESS_TOTAL_MB);
         if (compressMb <= 0) {
@@ -945,9 +954,10 @@ public class LiveRecordServiceImpl implements LiveRecordService {
         }
 
         long durationSeconds = (row.getDurationMs() == null ? 0 : row.getDurationMs()) / 1000;
-        // 超时给得极宽（4 倍实时 + 1 小时）：这条命令本来就慢，
-        // 太紧会把"正在正常压缩"误判成卡死；太松又怕真卡住。4 倍实时是 x265 在 4 核上的宽松上界。
-        long timeoutSeconds = Math.max(3600, durationSeconds * 4 + 3600);
+        // 超时给得宽（4 倍实时 + 1 小时）：这条命令本来就慢，太紧会误判卡死。
+        // 🔴 2026-12-25：原注释按 x265 估；改用 libx264 后单场实测仍会超时，
+        // 加 2 小时封顶，避免超长直播把 CPU 霸占四五个小时才轮到失败处理。
+        long timeoutSeconds = Math.min(7200, Math.max(3600, durationSeconds * 4 + 3600));
 
         log.info("开始压缩录播 {}（房间 {}）：{} MB，目标高度 {}，CRF {}，preset {}，"
                         + "预计很慢（纯 CPU，4 核机上可能数小时），期间不影响录制与推送",
@@ -960,8 +970,22 @@ public class LiveRecordServiceImpl implements LiveRecordService {
 
         long dstBytes = sizeOf(dst);
         if (!result.ok() || dstBytes <= 0) {
-            log.warn("压缩失败（ffmpeg exit={}，产物 {} 字节），源文件原样保留", result.exitCode(), dstBytes);
+            log.warn("压缩失败（ffmpeg exit={}，超时={}，产物 {} 字节），源文件原样保留",
+                    result.exitCode(), result.timedOut(), dstBytes);
             deleteQuietly(dst);
+            if (result.timedOut()) {
+                // 🔴 2026-12-25 修：墙钟超时 = 这场在当前机器上压不完。若只删产物、不改库，
+                // 下一轮巡检（2 小时后）又会选同一个最老场次从头压，形成 CPU 死循环
+                // （fid=55 自 12-24 18:25 起已这样空转 15 小时，每轮占 3.6 核）。
+                // 标记跳过 + 熔断本进程后续压缩，避免下一场接着白烧 CPU。
+                markCompressSkipped(row.getFid());
+                compressExhausted.set(true);
+                log.warn("压缩超时，已标记录播 {} 跳过压缩并熔断本进程自动压缩："
+                                + "当前算力无法在 {} 秒内压完该场，继续重试只会导致 CPU 长期打满。"
+                                + "请调整 {}（压小/设 0 关掉）或压缩参数（preset/CRF/高度）后重启生效",
+                        row.getFid(), timeoutSeconds,
+                        LoadDSConfig.KEY_BILI_RECORD_COMPRESS_TOTAL_MB);
+            }
             return false;
         }
         if (dstBytes >= srcBytes) {
@@ -971,10 +995,7 @@ public class LiveRecordServiceImpl implements LiveRecordService {
                             + "可考虑调大 {} / 调整 preset",
                     srcBytes / MB, dstBytes / MB, LoadDSConfig.KEY_BILI_RECORD_COMPRESS_CRF);
             deleteQuietly(dst);
-            fileMapper.update(null, new LambdaUpdateWrapper<LiveRecordFile>()
-                    .eq(LiveRecordFile::getFid, row.getFid())
-                    .set(LiveRecordFile::getCompressed, 1)
-                    .set(LiveRecordFile::getUpdateTime, System.currentTimeMillis()));
+            markCompressSkipped(row.getFid());
             return true;
         }
 
@@ -992,6 +1013,14 @@ public class LiveRecordServiceImpl implements LiveRecordService {
                 srcBytes > 0 ? (100 - size * 100 / srcBytes) : 0,
                 (System.currentTimeMillis() - started) / 60000);
         return true;
+    }
+
+    /** 把某场标记为「已处理过压缩」，让 oldestCompressible() 不再反复选中它（零 DDL，复用 compressed 列）。 */
+    private void markCompressSkipped(long fid) {
+        fileMapper.update(null, new LambdaUpdateWrapper<LiveRecordFile>()
+                .eq(LiveRecordFile::getFid, fid)
+                .set(LiveRecordFile::getCompressed, 1)
+                .set(LiveRecordFile::getUpdateTime, System.currentTimeMillis()));
     }
 
     /**
@@ -1199,6 +1228,9 @@ public class LiveRecordServiceImpl implements LiveRecordService {
         sb.append("正在录制 ").append(active.size()).append(" 路");
         if (compressing.get()) {
             sb.append("，后台压缩进行中");
+        }
+        if (compressExhausted.get()) {
+            sb.append("，⚠压缩因超时已熔断（需调参/重启恢复）");
         }
         return sb.toString();
     }
