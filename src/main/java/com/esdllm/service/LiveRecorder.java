@@ -497,6 +497,13 @@ public class LiveRecorder {
         cmd.add("aac");
         cmd.add("-b:a");
         cmd.add("128k");
+        // 🔴 2026-12-25：禁止按容器时间戳做 CFR 补帧（-vsync 0 = passthrough）。
+        // 多段重连拼出来的源可能带错乱时间戳：fid=55 实际只录了 13m42s / 41194 帧，
+        // 但 mp4 的 mdhd 被写成 6h01m ⇒ 默认同步模式会按 6 小时时间轴补出约 65 万帧，
+        // 于是压 2 小时都压不完、产物还反超源（CPU 长期 359%）。
+        // passthrough 只编码源里真实存在的包，帧数从 65 万降到 4.1 万，压缩才能收敛。
+        cmd.add("-vsync");
+        cmd.add("0");
         cmd.add("-movflags");
         cmd.add("+faststart");
         cmd.add(out.toString());

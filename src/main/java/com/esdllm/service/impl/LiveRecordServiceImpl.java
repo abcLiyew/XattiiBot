@@ -954,9 +954,9 @@ public class LiveRecordServiceImpl implements LiveRecordService {
         }
 
         long durationSeconds = (row.getDurationMs() == null ? 0 : row.getDurationMs()) / 1000;
-        // 超时给得宽（4 倍实时 + 1 小时）：这条命令本来就慢，太紧会误判卡死。
-        // 🔴 2026-12-25：原注释按 x265 估；改用 libx264 后单场实测仍会超时，
-        // 加 2 小时封顶，避免超长直播把 CPU 霸占四五个小时才轮到失败处理。
+        // 超时按录制墙钟估算（4 倍实时 + 1 小时），2 小时封顶防超长直播霸占 CPU。
+        // ⚠️ 不要改用容器的 duration：多段重连源的时间戳会错乱（fid=55 实录 13m42s，
+        // 容器 mdhd 却写 6h01m），按容器时长算超时会离谱地放大。
         long timeoutSeconds = Math.min(7200, Math.max(3600, durationSeconds * 4 + 3600));
 
         log.info("开始压缩录播 {}（房间 {}）：{} MB，目标高度 {}，CRF {}，preset {}，"

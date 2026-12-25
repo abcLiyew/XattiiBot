@@ -242,10 +242,20 @@ public class LoadDSConfig {
     public static final int DEFAULT_RECORD_HARD_TOTAL_MB = 25600;
     /** 默认压缩目标最大高度（像素） */
     public static final int DEFAULT_RECORD_COMPRESS_HEIGHT = 720;
-    /** 默认 H.265 CRF */
-    public static final int DEFAULT_RECORD_COMPRESS_CRF = 28;
-    /** 默认 x265 preset */
-    public static final String DEFAULT_RECORD_COMPRESS_PRESET = "fast";
+    /**
+     * 默认 x264 CRF（2026-12-25 从 28 调到 32）。
+     *
+     * <p>28 对已很省的低码率源会分配过高码率，压完反而比源大；32 在 720p 存档画质可接受，
+     * 且对 6 Mbps 级的 1080p 直播源仍能省 80% 以上。
+     */
+    public static final int DEFAULT_RECORD_COMPRESS_CRF = 32;
+    /**
+     * 默认 x264 preset（2026-12-25 从 fast 调到 veryfast）。
+     *
+     * <p>4 核机 + 云主机 steal 下 fast 压 25 分钟 1080p30 都要将近 2 小时；
+     * veryfast 约快一倍，体积只多 10~15%，配合 CRF 32 依然有可观压缩收益。
+     */
+    public static final String DEFAULT_RECORD_COMPRESS_PRESET = "veryfast";
     /** 默认录制清晰度 qn（原画） */
     public static final int DEFAULT_RECORD_QUALITY = 10000;
     /** 默认交付模式：auto（能推断出 NapCat 可达基址就走 URL，否则本地路径） */
@@ -382,7 +392,7 @@ public class LoadDSConfig {
      * <p>录播总占用超过它就<b>开始压缩最旧的、还没压缩过的</b>（保留标记的除外），
      * 压到水位以下为止。/ {@code LiveRecordServiceImpl#maintain()} 是唯一读它的地方。
      *
-     * <p>⚠️ <b>压缩是纯 CPU 的 H.265 重编码，很慢</b>（这台机器 4 核、无硬件编码器，
+     * <p>⚠️ <b>压缩是纯 CPU 的 x264 重编码，很慢</b>（这台机器 4 核、无硬件编码器，
      * 15 GB 可能要数小时），所以它是**串行后台任务**、不会影响录制与推送；
      * 但也正因为它慢，<b>水位之差（25GB - 15GB = 10GB）就是留给它的缓冲</b>。
      * 把两个值调得很接近，会出现"还没压完就到删除线"的抖动。
@@ -403,25 +413,25 @@ public class LoadDSConfig {
     /**
      * 配置键：压缩后的<b>目标最大高度</b>（像素），默认 {@code 720}；{@code ≤0} = 不改分辨率。
      *
-     * <p>与 CRF 一起决定压缩比。源是 1080p 时降到 720p 通常能再省三成，配合 H.265 整体减半左右。
+     * <p>与 CRF 一起决定压缩比。源是 1080p 时降到 720p 通常能再省三成，配合 x264 整体减半左右。
      * 宽度按比例自适应（{@code scale=-2:h}），不会被拉变形。
      */
     public static final String KEY_BILI_RECORD_COMPRESS_HEIGHT = "biliRecordCompressHeight";
 
     /**
-     * 配置键：H.265 的 <b>CRF</b>（恒定质量因子），默认 {@code 28}。
+     * 配置键：x264 的 <b>CRF</b>（恒定质量因子），默认 {@code 32}（2026-12-25 从 28 调高）。
      *
-     * <p>数值越大越糊、越小越清晰也越大。x265 的 28 大致相当于 x264 的 23（默认值），
-     * 在录播这种"能看清就行"的场景是合适的；要更清晰就往 24 调。
+     * <p>数值越大越糊、越小越清晰也越大。CRF 28 对低码率源反而会膨胀，32 在 720p 存档场景
+     * 画质可接受且对 6 Mbps 级 1080p 源仍能省 80% 以上；要更清晰可往 28 调。
      */
     public static final String KEY_BILI_RECORD_COMPRESS_CRF = "biliRecordCompressCrf";
 
     /**
-     * 配置键：x265 的 <b>preset</b>，默认 {@code fast}。
+     * 配置键：x264 的 <b>preset</b>，默认 {@code veryfast}（2026-12-25 从 fast 调快）。
      *
      * <p>⚠️ 这是"画质/体积"与"耗时"的旋钮，在 4 核机器上差别是**数倍**：
-     * {@code medium} 比 {@code fast} 慢一倍多、只省几个百分点。默认 {@code fast} 是
-     * 按这台机器的实际能力选的；想省时间可以降到 {@code veryfast}。
+     * {@code fast} 比 {@code veryfast} 慢约一倍、只省 10~15%。默认 {@code veryfast}
+     * 是按这台 4 核云主机（有 steal）的实际能力选的。
      */
     public static final String KEY_BILI_RECORD_COMPRESS_PRESET = "biliRecordCompressPreset";
 
@@ -1182,7 +1192,7 @@ public class LoadDSConfig {
         } else if (KEY_BILI_RECORD_COMPRESS_HEIGHT.equals(key)
                 || KEY_BILI_RECORD_COMPRESS_CRF.equals(key)
                 || KEY_BILI_RECORD_COMPRESS_PRESET.equals(key)) {
-            log.info("录播压缩参数已改：{} = {}（⚠️ preset 在 4 核机上耗时差别数倍，fast 与 medium 之间能差一倍多）",
+            log.info("录播压缩参数已改：{} = {}（⚠️ preset 在 4 核机上耗时差别数倍，veryfast 比 fast 约快一倍）",
                     key, configMap.get(key));
         } else if (KEY_BILI_RECORD_PREVIEW_KBPS.equals(key)) {
             int kbps = intOf(key, DEFAULT_RECORD_PREVIEW_KBPS);
